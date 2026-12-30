@@ -1,0 +1,82 @@
+name: web-check
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: probe
+        run: |
+          set +e
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          mkdir -p /tmp/out
+          {
+            echo "time: $(date -u)"
+            echo "--- ip ---"; curl -sS -m 15 https://ipinfo.io/json
+            echo; echo "--- signup headers ---"; curl -sS -m 20 -D - -o /tmp/out/signup_curl.html -A "$UA" https://github.com/signup | head -40
+            echo "--- signup size ---"; wc -c /tmp/out/signup_curl.html; head -c 500 /tmp/out/signup_curl.html
+            echo; echo "--- password_reset ---"; curl -sS -m 20 -o /dev/null -w '%{http_code}\n' -A "$UA" https://github.com/password_reset
+            echo "--- mail.tm ---"; curl -sS -m 20 -o /dev/null -w '%{http_code}\n' https://api.mail.tm/domains
+            echo "--- login ---"; curl -sS -m 20 -o /dev/null -w '%{http_code}\n' -A "$UA" https://github.com/login
+          } > /tmp/out/probe_curl.txt 2>&1
+          cat /tmp/out/probe_curl.txt
+      - name: browser-probe
+        run: |
+          set +e
+          npm init -y >/dev/null 2>&1
+          npm i playwright@1.49.1 >/dev/null 2>&1
+          npx playwright install --with-deps chromium >/tmp/out/pw_install.txt 2>&1
+          cat > /tmp/bp.js <<'JS'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          (async () => {
+            const out = {};
+            try {
+              const browser = await chromium.launch({ headless: true, args: ['--disable-blink-features=AutomationControlled'] });
+              const ctx = await browser.newContext({
+                viewport: { width: 1366, height: 900 },
+                locale: 'en-US',
+                userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+              });
+              const page = await ctx.newPage();
+              const resp = await page.goto('https://github.com/signup', { waitUntil: 'domcontentloaded', timeout: 60000 });
+              await page.waitForTimeout(4000);
+              out.status = resp ? resp.status() : null;
+              out.headers = resp ? resp.headers() : null;
+              out.url = page.url();
+              out.title = await page.title();
+              out.ua = await page.evaluate(() => navigator.userAgent);
+              out.text = (await page.evaluate(() => document.body.innerText)).slice(0, 3000);
+              out.inputs = await page.evaluate(() => Array.from(document.querySelectorAll('input,select,button')).map(e => ({tag:e.tagName, type:e.type||'', name:e.name||'', id:e.id||'', ph:e.placeholder||'', txt:(e.innerText||'').trim().slice(0,60), aria:e.getAttribute('aria-label')||''})));
+              out.frames = page.frames().map(f => f.url());
+              await page.screenshot({ path: '/tmp/out/signup_probe.png', fullPage: true });
+              await ctx.storageState({ path: '/tmp/out/state_probe.json' });
+              fs.writeFileSync('/tmp/out/probe_browser.json', JSON.stringify(out, null, 2));
+              await browser.close();
+            } catch (e) {
+              out.error = String(e && e.stack || e);
+              fs.writeFileSync('/tmp/out/probe_browser.json', JSON.stringify(out, null, 2));
+            }
+          })();
+JS
+          cd "$GITHUB_WORKSPACE" && NODE_PATH="$GITHUB_WORKSPACE/node_modules" node /tmp/bp.js
+          ls -la /tmp/out
+      - name: save
+        if: always()
+        run: |
+          cp -r /tmp/out/. . 2>/dev/null || true
+          echo "node_modules/" > .gitignore
+          git config user.email "check@users.noreply.github.com"
+          git config user.name "web-check"
+          git add -A
+          git commit -m "probe $(date -u +%H%M%S)" || true
+          git push origin HEAD:refs/heads/out --force || true
